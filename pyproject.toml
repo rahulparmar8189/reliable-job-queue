@@ -1,0 +1,18 @@
+[project]
+name = "jobqueue"
+version = "0.1.0"
+description = "A durable job queue on Postgres: leases, retries, dead-letter recovery"
+requires-python = ">=3.12"
+dependencies = [
+    "psycopg[binary]>=3.3.10",
+    "typer>=0.29.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
