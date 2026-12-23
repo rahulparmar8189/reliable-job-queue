@@ -2,7 +2,7 @@
 
 A durable background job queue on Postgres: leases with crash recovery, exponential-backoff retries, and a replayable dead-letter queue. At-least-once delivery plus idempotency.
 
-Status: in progress (Phase 0 done: schema and test harness).
+Status: in progress (Phase 1 done: enqueue, lease and ack, with no double-leasing under 50 concurrent workers).
 
 ## Dev
 
