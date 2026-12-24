@@ -50,15 +50,22 @@ def enqueue(
     return row[0]
 
 
-def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -> Job | None:
+def lease(
+    conn: psycopg.Connection,
+    worker_id: str,
+    lease_seconds: float = 30,
+    types: list[str] | None = None,
+) -> Job | None:
     """Claim the next due job, or return None if nothing is available.
+
+    With types, only jobs of those types are considered.
 
     Jobs whose lease ran out (the worker crashed or stalled) are claimable
     again, and each claim counts as an attempt. One that already used its last
     attempt goes to the dead-letter queue instead. The claim must be committed
     before the job runs, so use an autocommit connection.
     """
-    while job := _claim(conn, worker_id, lease_seconds):
+    while job := _claim(conn, worker_id, lease_seconds, types):
         if job.attempts <= job.max_attempts:
             return job
         fail(conn, job, "lease expired on the final attempt (worker crashed or stalled)")
@@ -68,7 +75,9 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
 # ponytail: the index is ordered by priority, so a claim steps over every future job
 # with a higher priority than the next due one (about 13 ms at 100k of them, 0.3 ms
 # without). If that matters, hold future jobs in a separate 'scheduled' status.
-def _claim(conn: psycopg.Connection, worker_id: str, lease_seconds: float) -> Job | None:
+def _claim(
+    conn: psycopg.Connection, worker_id: str, lease_seconds: float, types: list[str] | None
+) -> Job | None:
     with conn.cursor(row_factory=class_row(Job)) as cur:
         return cur.execute(
             """
@@ -80,8 +89,9 @@ def _claim(conn: psycopg.Connection, worker_id: str, lease_seconds: float) -> Jo
                 lease_expires_at = now() + make_interval(secs => %s)
             WHERE id = (
                 SELECT id FROM jobs
-                WHERE (status = 'queued' AND run_at <= now())
-                   OR (status = 'running' AND lease_expires_at <= now())
+                WHERE ((status = 'queued' AND run_at <= now())
+                    OR (status = 'running' AND lease_expires_at <= now()))
+                  AND (%s::text[] IS NULL OR type = ANY(%s))
                 ORDER BY priority DESC, run_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -89,7 +99,7 @@ def _claim(conn: psycopg.Connection, worker_id: str, lease_seconds: float) -> Jo
             RETURNING id, type, payload, attempts, max_attempts,
                       locked_by, lease_token, lease_expires_at
             """,
-            (worker_id, lease_seconds),
+            (worker_id, lease_seconds, types, types),
         ).fetchone()
 
 
