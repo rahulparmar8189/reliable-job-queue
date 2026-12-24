@@ -30,7 +30,15 @@ def enqueue(
     run_at: datetime | None = None,
     max_attempts: int = 5,
 ) -> UUID:
-    """Add a job. Runs in the caller's transaction, if one is open."""
+    """Add a job. Runs in the caller's transaction, if one is open.
+
+    Higher priority runs first, then earliest run_at. Priority is strict: a steady
+    stream of high-priority jobs starves lower ones. run_at delays the job until
+    then and must be timezone-aware.
+    """
+    if run_at is not None and run_at.utcoffset() is None:
+        # Postgres would read it in the session's timezone, hours off with no error.
+        raise ValueError("run_at must be timezone-aware")
     row = conn.execute(
         """
         INSERT INTO jobs (type, payload, priority, run_at, max_attempts)
@@ -57,6 +65,9 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
     return None
 
 
+# ponytail: the index is ordered by priority, so a claim steps over every future job
+# with a higher priority than the next due one (about 13 ms at 100k of them, 0.3 ms
+# without). If that matters, hold future jobs in a separate 'scheduled' status.
 def _claim(conn: psycopg.Connection, worker_id: str, lease_seconds: float) -> Job | None:
     with conn.cursor(row_factory=class_row(Job)) as cur:
         return cur.execute(
