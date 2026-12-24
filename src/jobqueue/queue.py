@@ -43,8 +43,10 @@ def enqueue(
 def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -> Job | None:
     """Claim the next due job, or return None if nothing is available.
 
-    The claim must be committed before the job runs, so use an autocommit
-    connection. worker_id must be unique per worker: ack relies on it.
+    Jobs whose lease ran out (the worker crashed or stalled) are claimable
+    again, and each claim counts as an attempt. The claim must be committed
+    before the job runs, so use an autocommit connection. worker_id must be
+    unique per worker: ack and heartbeat rely on it.
     """
     with conn.cursor(row_factory=class_row(Job)) as cur:
         return cur.execute(
@@ -56,7 +58,8 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
                 lease_expires_at = now() + make_interval(secs => %s)
             WHERE id = (
                 SELECT id FROM jobs
-                WHERE status = 'queued' AND run_at <= now()
+                WHERE (status = 'queued' AND run_at <= now())
+                   OR (status = 'running' AND lease_expires_at <= now())
                 ORDER BY priority DESC, run_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
@@ -67,14 +70,31 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
         ).fetchone()
 
 
-def ack(conn: psycopg.Connection, job_id: UUID, worker_id: str) -> bool:
-    """Mark a job succeeded. False means this worker doesn't hold the job."""
+# Fencing: locked_by + attempts identify one specific claim, so a worker that
+# lost its lease can't touch the job, even if it later re-claimed it itself.
+
+
+def heartbeat(conn: psycopg.Connection, job: Job, lease_seconds: float = 30) -> bool:
+    """Extend the lease from now. False means the job was lost: stop working on it."""
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET lease_expires_at = now() + make_interval(secs => %s)
+        WHERE id = %s AND locked_by = %s AND attempts = %s AND status = 'running'
+        """,
+        (lease_seconds, job.id, job.locked_by, job.attempts),
+    )
+    return cur.rowcount == 1
+
+
+def ack(conn: psycopg.Connection, job: Job) -> bool:
+    """Mark a job succeeded. False means this claim no longer holds the job."""
     cur = conn.execute(
         """
         UPDATE jobs
         SET status = 'succeeded', finished_at = now(), locked_by = NULL, lease_expires_at = NULL
-        WHERE id = %s AND locked_by = %s AND status = 'running'
+        WHERE id = %s AND locked_by = %s AND attempts = %s AND status = 'running'
         """,
-        (job_id, worker_id),
+        (job.id, job.locked_by, job.attempts),
     )
     return cur.rowcount == 1

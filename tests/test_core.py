@@ -1,6 +1,9 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier
+
+import pytest
 
 from jobqueue import db
 from jobqueue.queue import ack, enqueue, lease
@@ -18,7 +21,7 @@ def test_enqueue_lease_ack(conn):
     assert (job.attempts, job.locked_by) == (1, "w1")
     assert lease(conn, "w2") is None  # already taken
 
-    assert ack(conn, job.id, "w1")
+    assert ack(conn, job)
     row = conn.execute("SELECT status, locked_by, finished_at IS NOT NULL FROM jobs").fetchone()
     assert row == ("succeeded", None, True)
     assert lease(conn, "w1") is None
@@ -31,9 +34,9 @@ def test_lease_on_empty_queue(conn):
 def test_only_the_holder_can_ack_and_only_once(conn):
     enqueue(conn, "t")
     job = lease(conn, "w1")
-    assert not ack(conn, job.id, "w2")
-    assert ack(conn, job.id, "w1")
-    assert not ack(conn, job.id, "w1")
+    assert not ack(conn, replace(job, locked_by="w2"))
+    assert ack(conn, job)
+    assert not ack(conn, job)
 
 
 def test_enqueue_rolls_back_with_the_callers_transaction(conn):
@@ -42,9 +45,14 @@ def test_enqueue_rolls_back_with_the_callers_transaction(conn):
     assert lease(conn, "w1") is None
 
 
-def test_concurrent_workers_lease_each_job_exactly_once(conn, test_dsn):
+@pytest.mark.parametrize("abandoned", [False, True], ids=["queued", "expired-lease"])
+def test_concurrent_workers_lease_each_job_exactly_once(conn, test_dsn, abandoned):
     with conn.transaction():
         ids = {enqueue(conn, "t", {"n": n}) for n in range(JOBS)}
+    if abandoned:  # as if a previous worker had claimed them all and died
+        conn.execute(
+            "UPDATE jobs SET status='running', attempts=1, locked_by='gone', lease_expires_at=now()"
+        )
     start = Barrier(WORKERS, timeout=30)
 
     def work(n):
@@ -53,7 +61,7 @@ def test_concurrent_workers_lease_each_job_exactly_once(conn, test_dsn):
             start.wait()  # everyone connected, now race
             while job := lease(c, f"w{n}"):
                 leased.append(job.id)
-                assert ack(c, job.id, f"w{n}")
+                assert ack(c, job)
         return leased
 
     with ThreadPoolExecutor(WORKERS) as pool:
@@ -62,5 +70,5 @@ def test_concurrent_workers_lease_each_job_exactly_once(conn, test_dsn):
     assert set(leases) == ids  # none lost
     assert set(leases.values()) == {1}  # none leased twice
     assert conn.execute("SELECT status, attempts, count(*) FROM jobs GROUP BY 1, 2").fetchall() == [
-        ("succeeded", 1, JOBS)
+        ("succeeded", 2 if abandoned else 1, JOBS)
     ]
