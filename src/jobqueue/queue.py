@@ -1,3 +1,4 @@
+import random
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -16,6 +17,7 @@ class Job:
     attempts: int
     max_attempts: int
     locked_by: str
+    lease_token: UUID
     lease_expires_at: datetime
 
 
@@ -44,10 +46,18 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
     """Claim the next due job, or return None if nothing is available.
 
     Jobs whose lease ran out (the worker crashed or stalled) are claimable
-    again, and each claim counts as an attempt. The claim must be committed
-    before the job runs, so use an autocommit connection. worker_id must be
-    unique per worker: ack and heartbeat rely on it.
+    again, and each claim counts as an attempt. One that already used its last
+    attempt goes to the dead-letter queue instead. The claim must be committed
+    before the job runs, so use an autocommit connection.
     """
+    while job := _claim(conn, worker_id, lease_seconds):
+        if job.attempts <= job.max_attempts:
+            return job
+        fail(conn, job, "lease expired on the final attempt (worker crashed or stalled)")
+    return None
+
+
+def _claim(conn: psycopg.Connection, worker_id: str, lease_seconds: float) -> Job | None:
     with conn.cursor(row_factory=class_row(Job)) as cur:
         return cur.execute(
             """
@@ -55,6 +65,7 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
             SET status = 'running',
                 attempts = attempts + 1,
                 locked_by = %s,
+                lease_token = gen_random_uuid(),
                 lease_expires_at = now() + make_interval(secs => %s)
             WHERE id = (
                 SELECT id FROM jobs
@@ -64,14 +75,15 @@ def lease(conn: psycopg.Connection, worker_id: str, lease_seconds: float = 30) -
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING id, type, payload, attempts, max_attempts, locked_by, lease_expires_at
+            RETURNING id, type, payload, attempts, max_attempts,
+                      locked_by, lease_token, lease_expires_at
             """,
             (worker_id, lease_seconds),
         ).fetchone()
 
 
-# Fencing: locked_by + attempts identify one specific claim, so a worker that
-# lost its lease can't touch the job, even if it later re-claimed it itself.
+# Fencing: lease_token identifies one specific claim and is cleared when the job
+# leaves 'running', so a worker that lost its lease can't touch the job.
 
 
 def heartbeat(conn: psycopg.Connection, job: Job, lease_seconds: float = 30) -> bool:
@@ -80,9 +92,9 @@ def heartbeat(conn: psycopg.Connection, job: Job, lease_seconds: float = 30) -> 
         """
         UPDATE jobs
         SET lease_expires_at = now() + make_interval(secs => %s)
-        WHERE id = %s AND locked_by = %s AND attempts = %s AND status = 'running'
+        WHERE id = %s AND lease_token = %s
         """,
-        (lease_seconds, job.id, job.locked_by, job.attempts),
+        (lease_seconds, job.id, job.lease_token),
     )
     return cur.rowcount == 1
 
@@ -92,9 +104,56 @@ def ack(conn: psycopg.Connection, job: Job) -> bool:
     cur = conn.execute(
         """
         UPDATE jobs
-        SET status = 'succeeded', finished_at = now(), locked_by = NULL, lease_expires_at = NULL
-        WHERE id = %s AND locked_by = %s AND attempts = %s AND status = 'running'
+        SET status = 'succeeded', finished_at = now(),
+            locked_by = NULL, lease_token = NULL, lease_expires_at = NULL
+        WHERE id = %s AND lease_token = %s
         """,
-        (job.id, job.locked_by, job.attempts),
+        (job.id, job.lease_token),
+    )
+    return cur.rowcount == 1
+
+
+def fail(
+    conn: psycopg.Connection,
+    job: Job,
+    error: str,
+    *,
+    base_seconds: float = 1,
+    max_seconds: float = 3600,
+) -> str | None:
+    """Record a failed attempt: retry later, or dead-letter if attempts ran out.
+
+    The delay doubles each attempt up to max_seconds, then is randomised between
+    half and all of that so jobs that failed together don't retry together.
+    Returns the new status ('queued' or 'dead'), or None if the job was lost.
+    """
+    delay = min(max_seconds, base_seconds * 2.0 ** min(job.attempts - 1, 60))
+    row = conn.execute(
+        """
+        UPDATE jobs
+        SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+            finished_at = CASE WHEN attempts >= max_attempts THEN now() END,
+            attempts = least(attempts, max_attempts),
+            run_at = now() + make_interval(secs => %s),
+            last_error = %s,
+            locked_by = NULL, lease_token = NULL, lease_expires_at = NULL
+        WHERE id = %s AND lease_token = %s
+        RETURNING status
+        """,
+        # Postgres text can't hold NUL bytes, and a bad message must not block the retry.
+        (random.uniform(delay / 2, delay), error.replace("\x00", ""), job.id, job.lease_token),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def replay(conn: psycopg.Connection, job_id: UUID) -> bool:
+    """Requeue a dead job with a fresh set of attempts. False if it isn't dead."""
+    cur = conn.execute(
+        """
+        UPDATE jobs
+        SET status = 'queued', attempts = 0, run_at = now(), finished_at = NULL
+        WHERE id = %s AND status = 'dead'
+        """,
+        (job_id,),
     )
     return cur.rowcount == 1

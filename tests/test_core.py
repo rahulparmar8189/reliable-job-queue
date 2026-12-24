@@ -2,6 +2,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_lease_on_empty_queue(conn):
 def test_only_the_holder_can_ack_and_only_once(conn):
     enqueue(conn, "t")
     job = lease(conn, "w1")
-    assert not ack(conn, replace(job, locked_by="w2"))
+    assert not ack(conn, replace(job, lease_token=uuid4()))
     assert ack(conn, job)
     assert not ack(conn, job)
 
