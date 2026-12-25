@@ -26,6 +26,15 @@ def test_higher_priority_first_then_oldest(conn):
     assert drain(conn) == ["high-1", "high-2", "normal-1", "normal-2", "low"]
 
 
+def test_batch_runs_in_order_and_a_recovered_job_keeps_its_place(conn):
+    with conn.transaction():
+        for n in range(20):
+            enqueue(conn, str(n))
+    assert lease(conn, "crashed").type == "0"
+    conn.execute("UPDATE jobs SET lease_expires_at = now() WHERE status = 'running'")
+    assert drain(conn) == [str(n) for n in range(20)]
+
+
 def test_priority_beats_waiting_longer(conn):
     enqueue(conn, "old", run_at=from_now(hours=-1))
     enqueue(conn, "urgent", priority=1)

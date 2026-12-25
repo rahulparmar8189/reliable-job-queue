@@ -4,7 +4,7 @@ CREATE TABLE jobs (
     type             text        NOT NULL,
     payload          jsonb       NOT NULL DEFAULT '{}',
     priority         int         NOT NULL DEFAULT 0,          -- higher runs first
-    run_at           timestamptz NOT NULL DEFAULT now(),      -- not before this time
+    run_at           timestamptz NOT NULL DEFAULT clock_timestamp(), -- not before this time
     idempotency_key  text        UNIQUE,                      -- duplicate enqueues collapse
     status           text        NOT NULL DEFAULT 'queued'
                      CHECK (status IN ('queued', 'running', 'succeeded', 'dead')),

@@ -1,10 +1,13 @@
 """A handler that is safe to run twice: each job charges the account exactly once.
 
-Run a worker with: JOBQUEUE_DSN=... python demo/charges.py [failure_rate]
+Run a worker with: JOBQUEUE_DSN=... python demo/charges.py [failure_rate [work_seconds]]
 """
 
+import os
 import random
+import signal
 import sys
+import time
 
 from jobqueue import db
 from jobqueue.worker import Worker
@@ -17,6 +20,7 @@ CREATE TABLE IF NOT EXISTS charge_runs (job_id uuid NOT NULL);
 """
 
 failure_rate = 0.0
+work_seconds = 0.0
 
 
 def maybe_fail(where):
@@ -26,6 +30,7 @@ def maybe_fail(where):
 
 def charge(job):
     account, cents = job.payload["account"], job.payload["cents"]
+    time.sleep(random.uniform(0, 2 * work_seconds))
     with db.connect() as conn:
         conn.execute("INSERT INTO charge_runs VALUES (%s)", (job.id,))
 
@@ -45,8 +50,18 @@ def charge(job):
     maybe_fail("after charging, before the queue knows")
 
 
+def poison(job):
+    """A job that takes its whole worker process down, every time."""
+    os.kill(os.getpid(), signal.SIGKILL)
+    time.sleep(60)  # the kill can take a moment; returning would complete the job
+
+
 if __name__ == "__main__":
-    failure_rate = float(sys.argv[1]) if len(sys.argv) > 1 else 0.0
+    failure_rate, work_seconds = [*map(float, sys.argv[1:]), 0.0, 0.0][:2]
     Worker(
-        {"charge": charge}, concurrency=2, lease_seconds=1, poll_seconds=0.1, retry_base_seconds=0.05
+        {"charge": charge, "poison": poison},
+        concurrency=2,
+        lease_seconds=1,
+        poll_seconds=0.1,
+        retry_base_seconds=0.05,
     ).run()

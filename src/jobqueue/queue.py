@@ -43,10 +43,12 @@ def enqueue(
     if run_at is not None and run_at.utcoffset() is None:
         # Postgres would read it in the session's timezone, hours off with no error.
         raise ValueError("run_at must be timezone-aware")
+    # clock_timestamp, not now(): now() is the same for a whole transaction, which would
+    # leave a batch in no particular order and send recovered jobs to the back of it.
     row = conn.execute(
         """
         INSERT INTO jobs (type, payload, priority, run_at, max_attempts, idempotency_key)
-        VALUES (%s, %s, %s, coalesce(%s, now()), %s, %s)
+        VALUES (%s, %s, %s, coalesce(%s, clock_timestamp()), %s, %s)
         ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING id
         """,

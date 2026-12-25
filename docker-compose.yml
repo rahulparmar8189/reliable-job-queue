@@ -1,0 +1,21 @@
+# Run the crash demo:  docker compose run --build --rm demo
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: demo
+    healthcheck:
+      # -h: during first-time setup Postgres only listens on its local socket
+      test: pg_isready -U postgres -h localhost
+      interval: 1s
+      retries: 60
+
+  demo:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGPASSWORD: demo
