@@ -61,6 +61,26 @@ def send_email(job):
 Worker({"email": send_email}, "dbname=jobqueue", concurrency=4).run()  # until SIGTERM or Ctrl-C
 ```
 
+## Example: LLM jobs
+
+LLM calls are slow, rate-limited and sometimes fail, which is what a job queue is for. [demo/triage.py](demo/triage.py) sorts support tickets with Claude (category, urgency, one-line summary):
+
+```
+uv run python demo/triage.py --simulate   # no API key: a local stand-in that fails half the time
+uv run python demo/triage.py              # real API: set ANTHROPIC_API_KEY first
+```
+
+| What happens | What the job does |
+|---|---|
+| Timeout, dropped connection, 5xx, overloaded | Retries with backoff |
+| Rate limited, or any error with a `retry-after` | Waits at least as long as the API asked (`raise RetryAfter(message, seconds)`) |
+| Bad request, bad key, or the model declines | Goes straight to the dead-letter queue (`raise PermanentError(message)`) |
+| Worker dies after saving the answer | The next run finds the saved answer and doesn't pay for a second call |
+
+The SDK's own retries are turned off, so there is one retry policy, and a waiting job doesn't hold up a worker. A worker that dies during a call, before the answer is saved, does pay for that call twice.
+
+The tests run the real Anthropic SDK against the local stand-in, not the live API.
+
 ## Idempotency
 
 A job can run more than once, for example if its worker dies after the work but before recording it. No queue can rule that out, so the aim is for a repeat to have no effect:

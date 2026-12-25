@@ -161,30 +161,40 @@ def fail(
     job: Job,
     error: str,
     *,
+    retry: bool = True,
+    min_delay_seconds: float = 0,
     base_seconds: float = 1,
     max_seconds: float = 3600,
 ) -> str | None:
     """Record a failed attempt: retry later, or dead-letter if attempts ran out.
 
     The delay doubles each attempt up to max_seconds, then is randomised between
-    half and all of that so jobs that failed together don't retry together.
+    half and all of that so jobs that failed together don't retry together. It is
+    never less than min_delay_seconds. With retry=False the job is dead-lettered now.
     Returns the new status ('queued' or 'dead'), or None if the job was lost.
     """
-    delay = min(max_seconds, base_seconds * 2.0 ** min(job.attempts - 1, 60))
+    backoff = min(max_seconds, base_seconds * 2.0 ** min(job.attempts - 1, 60))
+    delay = max(random.uniform(backoff / 2, backoff), min_delay_seconds * random.uniform(1, 1.1))
     row = conn.execute(
         """
         UPDATE jobs
-        SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
-            finished_at = CASE WHEN attempts >= max_attempts THEN now() END,
+        SET status = CASE WHEN %(retry)s AND attempts < max_attempts THEN 'queued' ELSE 'dead' END,
+            finished_at = CASE WHEN %(retry)s AND attempts < max_attempts THEN NULL ELSE now() END,
             attempts = least(attempts, max_attempts),
-            run_at = now() + make_interval(secs => %s),
-            last_error = %s,
+            run_at = now() + make_interval(secs => %(delay)s),
+            last_error = %(error)s,
             locked_by = NULL, lease_token = NULL, lease_expires_at = NULL
-        WHERE id = %s AND lease_token = %s
+        WHERE id = %(id)s AND lease_token = %(token)s
         RETURNING status
         """,
-        # Postgres text can't hold NUL bytes, and a bad message must not block the retry.
-        (random.uniform(delay / 2, delay), error.replace("\x00", ""), job.id, job.lease_token),
+        {
+            "retry": retry,
+            "delay": delay,
+            # Postgres text can't hold NUL bytes, and a bad message must not block the retry.
+            "error": error.replace("\x00", ""),
+            "id": job.id,
+            "token": job.lease_token,
+        },
     ).fetchone()
     return row[0] if row else None
 

@@ -20,11 +20,23 @@ log = logging.getLogger(__name__)
 Handler = Callable[[Job], Any]
 
 
+class PermanentError(Exception):
+    """Raise from a handler when retrying can't help: the job is dead-lettered now."""
+
+
+class RetryAfter(Exception):
+    """Raise from a handler to retry no sooner than the given number of seconds."""
+
+    def __init__(self, message: str, seconds: float):
+        super().__init__(message)
+        self.seconds = seconds
+
+
 class Worker:
     """Runs jobs whose type is in handlers, up to concurrency at a time.
 
     A handler that returns completes its job; one that raises fails it, to be
-    retried. Leases are extended for as long as the handler runs, so a handler
+    retried (see also PermanentError and RetryAfter). Leases are extended for as long as the handler runs, so a handler
     that can hang (a network call, say) needs its own timeout.
     """
 
@@ -112,9 +124,16 @@ class Worker:
         try:
             self._handlers[job.type](job)
         except BaseException as e:  # including SystemExit, which would only end this thread
-            log.warning("job %s failed, attempt %s", job.id, job.attempts, exc_info=True)
             error = f"{type(e).__name__}: {e}"
-            recorded = fail(conn, job, error, base_seconds=self._retry_base_seconds)
+            log.warning("job %s failed, attempt %s: %s", job.id, job.attempts, error, exc_info=True)
+            recorded = fail(
+                conn,
+                job,
+                error,
+                retry=not isinstance(e, PermanentError),
+                min_delay_seconds=e.seconds if isinstance(e, RetryAfter) else 0,
+                base_seconds=self._retry_base_seconds,
+            )
         else:
             recorded = ack(conn, job)
         if not recorded:

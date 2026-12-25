@@ -17,5 +17,6 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "anthropic>=2.25.0",
     "pytest>=9.2.0",
 ]

@@ -98,3 +98,21 @@ def test_claim_from_before_a_replay_is_fenced_out(conn):
     assert not heartbeat(conn, stale)
     assert not ack(conn, stale)
     assert ack(conn, current)
+
+
+def test_fail_without_retry_goes_straight_to_the_dlq(conn):
+    enqueue(conn, "t", max_attempts=5)
+    assert fail(conn, lease(conn, "w1"), "never going to work", retry=False) == "dead"
+    row = conn.execute("SELECT attempts, last_error, finished_at IS NOT NULL FROM jobs").fetchone()
+    assert row == (1, "never going to work", True)
+
+
+def test_min_delay_overrides_a_shorter_backoff_only(conn):
+    def wait_after(**options):
+        conn.execute("TRUNCATE jobs")
+        enqueue(conn, "t")
+        fail(conn, lease(conn, "w1"), "boom", **options)
+        return conn.execute("SELECT extract(epoch FROM run_at - now())::float FROM jobs").fetchone()[0]
+
+    assert 59 < wait_after(base_seconds=1, min_delay_seconds=60) <= 66
+    assert 49 < wait_after(base_seconds=100, min_delay_seconds=1) <= 100
