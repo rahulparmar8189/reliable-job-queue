@@ -2,7 +2,7 @@
 
 A durable background job queue on Postgres: leases with crash recovery, exponential-backoff retries, and a replayable dead-letter queue. At-least-once delivery plus idempotency.
 
-Status: in progress (Phase 5 done: crash recovery, retries with exponential backoff and jitter, a dead-letter queue with replay, priorities, scheduled jobs, and a concurrent worker with graceful shutdown).
+Status: in progress (Phase 6 done: crash recovery, retries with exponential backoff and jitter, a dead-letter queue with replay, priorities, scheduled jobs, a concurrent worker with graceful shutdown, and idempotency).
 
 ## Usage
 
@@ -20,7 +20,15 @@ def send_email(job):
 Worker({"email": send_email}, "dbname=jobqueue", concurrency=4).run()  # until SIGTERM or Ctrl-C
 ```
 
-A job can run more than once (for example if its worker dies after the work but before recording it), so handlers must be safe to repeat.
+## Idempotency
+
+A job can run more than once, for example if its worker dies after the work but before recording it. No queue can rule that out, so the aim is for a repeat to have no effect:
+
+- **Adding a job twice:** `enqueue(conn, "charge", {...}, idempotency_key="charge:order-42")` adds it once and returns the same id every time.
+- **Running a job twice, database effects:** write a row keyed by `job.id` in the same transaction as the effect, and skip the effect if the row exists. [demo/charges.py](demo/charges.py) does this.
+- **Running a job twice, external APIs:** pass `job.id` as the API's own idempotency key. If it has none, a repeat can take effect twice.
+
+`tests/test_idempotency.py` runs 1,000 charges through 10 worker processes with random failures and `kill -9`, and checks that each one is applied exactly once.
 
 ## Dev
 

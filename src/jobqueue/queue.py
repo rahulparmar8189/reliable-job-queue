@@ -29,25 +29,45 @@ def enqueue(
     priority: int = 0,
     run_at: datetime | None = None,
     max_attempts: int = 5,
+    idempotency_key: str | None = None,
 ) -> UUID:
     """Add a job. Runs in the caller's transaction, if one is open.
 
     Higher priority runs first, then earliest run_at. Priority is strict: a steady
     stream of high-priority jobs starves lower ones. run_at delays the job until
     then and must be timezone-aware.
+
+    If a job with this idempotency_key already exists, whatever its status, nothing
+    is added and that job's id is returned. To rerun a dead one, use replay.
     """
     if run_at is not None and run_at.utcoffset() is None:
         # Postgres would read it in the session's timezone, hours off with no error.
         raise ValueError("run_at must be timezone-aware")
     row = conn.execute(
         """
-        INSERT INTO jobs (type, payload, priority, run_at, max_attempts)
-        VALUES (%s, %s, %s, coalesce(%s, now()), %s)
+        INSERT INTO jobs (type, payload, priority, run_at, max_attempts, idempotency_key)
+        VALUES (%s, %s, %s, coalesce(%s, now()), %s, %s)
+        ON CONFLICT (idempotency_key) DO NOTHING
         RETURNING id
         """,
-        (type, Jsonb({} if payload is None else payload), priority, run_at, max_attempts),
+        (
+            type,
+            Jsonb({} if payload is None else payload),
+            priority,
+            run_at,
+            max_attempts,
+            idempotency_key,
+        ),
     ).fetchone()
-    return row[0]
+    if row:
+        return row[0]
+
+    job_id, existing_type = conn.execute(
+        "SELECT id, type FROM jobs WHERE idempotency_key = %s", (idempotency_key,)
+    ).fetchone()
+    if existing_type != type:  # two different jobs sharing a key: don't drop one silently
+        raise ValueError(f"idempotency_key {idempotency_key!r} belongs to a {existing_type!r} job")
+    return job_id
 
 
 def lease(
