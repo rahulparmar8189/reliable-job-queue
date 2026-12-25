@@ -2,7 +2,7 @@
 
 A durable background job queue on Postgres: leases with crash recovery, exponential-backoff retries, and a replayable dead-letter queue. At-least-once delivery plus idempotency.
 
-Status: in progress (Phase 6 done: crash recovery, retries with exponential backoff and jitter, a dead-letter queue with replay, priorities, scheduled jobs, a concurrent worker with graceful shutdown, and idempotency).
+Status: in progress (Phase 7 done: crash recovery, retries with exponential backoff and jitter, a dead-letter queue with replay, priorities, scheduled jobs, a concurrent worker with graceful shutdown, idempotency, and a command-line tool).
 
 ## Usage
 
@@ -29,6 +29,23 @@ A job can run more than once, for example if its worker dies after the work but 
 - **Running a job twice, external APIs:** pass `job.id` as the API's own idempotency key. If it has none, a repeat can take effect twice.
 
 `tests/test_idempotency.py` runs 1,000 charges through 10 worker processes with random failures and `kill -9`, and checks that each one is applied exactly once.
+
+## Command line
+
+Set `JOBQUEUE_DSN` to your database, then:
+
+```
+$ uv run jobqueue stats
+TYPE   READY  SCHEDULED  RUNNING  STALLED  SUCCEEDED  DEAD  OLDEST WAIT
+email  0      1          1        0        3          1     -
+emial  1      0          0        0        0          0     0:42:00
+```
+
+Here `emial` is a typo: no worker handles that type, so its wait keeps growing.
+
+- `jobqueue ls [--status STATUS] [--type TYPE] [--limit N]`: list jobs, newest first
+- `jobqueue dlq [--type TYPE] [--limit N]`: dead jobs with their error and payload
+- `jobqueue replay ID...` or `jobqueue replay --all [--type TYPE]`: requeue dead jobs
 
 ## Dev
 
